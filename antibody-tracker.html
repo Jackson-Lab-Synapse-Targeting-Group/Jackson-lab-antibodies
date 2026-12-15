@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Jackson Lab — Antibody Tracker</title>
 <style>
@@ -388,7 +390,7 @@
     <div class="stat"><div class="stat-num" id="stat-working">—</div><div class="stat-label">Validated</div></div>
   </div>
   <div style="display:flex;flex-direction:column;align-items:flex-end;gap:5px;margin-left:16px">
-    <span id="sync-status" style="font-size:0.75rem;color:var(--muted)">⟳ Loading…</span>
+    <span id="sync-status" style="font-size:0.75rem;color:var(--muted);cursor:pointer" title="Click to enter / change the shared-data passphrase" onclick="if(promptPassphrase('Enter the lab antibody tracker passphrase:'))loadFromRemote(false).then(r=>{if(r)refreshViews();})">⟳ Loading…</span>
     <button class="btn" style="padding:4px 10px;font-size:0.72rem" onclick="loadFromRemote().then(r=>{if(r)refreshViews();})" title="Reload latest shared data">↺ Refresh</button>
   </div>
 </header>
@@ -517,9 +519,31 @@
 // ── SHARED SYNC (Google Apps Script) ──────────────────────────────────────
 // Data lives in a Drive file owned by the lab manager and is read/written
 // through a deployed Apps Script web app (see apps-script/Code.gs).
-// Teammates need no login. Paste the web app URL below after deploying.
-const SYNC_URL = 'https://script.google.com/macros/s/AKfycbyD52ZtSVmz_D216tmQ80nbkD9DWqEzSDKX8UFfyCvSShGwzRAY4cuRZ-zTMwQKMlM/exec';
+// Teammates need no Google login, but must enter the lab passphrase once per
+// browser (it is stored only in that browser, never in this file or the repo).
+const SYNC_URL = 'PASTE_NEW_APPS_SCRIPT_URL_HERE';
 const SYNC_CONFIGURED = SYNC_URL.startsWith('https://script.google.com/');
+const PASS_KEY = 'jacksonLabAbsPass';
+
+function getPass() { try { return localStorage.getItem(PASS_KEY) || ''; } catch(e) { return ''; } }
+
+// Ask for the passphrase. Returns true if a new one was entered.
+function promptPassphrase(msg) {
+  const p = prompt(msg || 'Enter the lab antibody tracker passphrase:');
+  if (p === null || !p.trim()) return false;
+  try { localStorage.setItem(PASS_KEY, p.trim()); } catch(e) {}
+  return true;
+}
+
+// One POST to the script. text/plain avoids a CORS preflight, which Apps Script does not support.
+async function remoteCall(action, extra) {
+  const res = await fetch(SYNC_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action, pass: getPass(), ...(extra || {}) }),
+  });
+  return res.json();
+}
 
 let remoteRev   = 0;      // revision we last loaded/saved
 let remoteReady = false;  // true only after a successful load (prevents overwriting with stale data)
@@ -548,12 +572,17 @@ function refreshViews() {
 
 // ── Load ───────────────────────────────────────────────────────────────────
 // Returns true if the views need re-rendering.
-async function loadFromRemote() {
+async function loadFromRemote(allowPrompt = true) {
   if (!SYNC_CONFIGURED) { showSyncStatus('no-app'); return false; }
   showSyncStatus('loading');
   try {
-    const res = await fetch(`${SYNC_URL}?t=${Date.now()}`);
-    const j = await res.json();
+    if (!getPass() && allowPrompt) promptPassphrase();
+    let j = await remoteCall('load');
+    if (j.auth && allowPrompt) {
+      // wrong or missing passphrase: ask once more
+      if (promptPassphrase(getPass() ? 'Passphrase not accepted. Enter the lab antibody tracker passphrase:' : undefined)) j = await remoteCall('load');
+    }
+    if (j.auth) { remoteReady = false; showSyncStatus('auth'); return false; }
     if (!j.ok) throw new Error(j.error || 'Bad response');
     remoteRev = j.rev;
     remoteReady = true;
@@ -579,8 +608,8 @@ async function loadFromRemote() {
 async function pollRemote() {
   if (!SYNC_CONFIGURED || !remoteReady || saveInFlight || saveQueued || saveState._timer) return;
   try {
-    const res = await fetch(`${SYNC_URL}?t=${Date.now()}`);
-    const j = await res.json();
+    const j = await remoteCall('load');
+    if (j.auth) { remoteReady = false; showSyncStatus('auth'); return; }
     if (!j.ok || j.data == null || j.rev === remoteRev) return;
     if (saveInFlight || saveState._timer) return;
     remoteRev = j.rev;
@@ -592,25 +621,23 @@ async function pollRemote() {
 }
 
 // ── Save ───────────────────────────────────────────────────────────────────
-async function saveToRemote(force = false) {
+async function saveToRemote() {
   if (!SYNC_CONFIGURED) { showSyncStatus('no-app'); return; }
   if (!remoteReady) {
-    showSyncStatus('offline');
-    toast('Not connected - changes saved on this computer only', 'error');
+    showSyncStatus(getPass() ? 'offline' : 'auth');
+    toast('Not connected to the shared data - changes saved on this computer only (click the status in the header to enter the passphrase)', 'error');
     return;
   }
   if (saveInFlight) { saveQueued = true; return; }
   saveInFlight = true;
   showSyncStatus('saving');
   try {
-    const res = await fetch(SYNC_URL, {
-      method: 'POST',
-      // text/plain avoids a CORS preflight, which Apps Script does not support
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ baseRev: remoteRev, data: currentPayload(), force }),
-    });
-    const j = await res.json();
-    if (j.ok) {
+    const j = await remoteCall('save', { baseRev: remoteRev, data: currentPayload() });
+    if (j.auth) {
+      remoteReady = false;
+      showSyncStatus('auth');
+      toast('Passphrase no longer accepted - changes kept on this computer. Click the status in the header to re-enter it.', 'error');
+    } else if (j.ok) {
       remoteRev = j.rev;
       showSyncStatus('ok');
       toast('Saved');
@@ -644,6 +671,7 @@ function showSyncStatus(state) {
     offline:   ['⚠ Offline - cached data (not saving to shared)', 'var(--yellow)'],
     'no-file': ['⚠ No shared data yet - publishing this browser\'s data', 'var(--yellow)'],
     'no-app':  ['⚙ Sync URL not configured',      'var(--muted)'],
+    auth:      ['🔒 Passphrase needed - click here', 'var(--red)'],
     error:     ['✕ Sync error',                  'var(--red)'],
   };
   const [text, color] = map[state] || map.error;

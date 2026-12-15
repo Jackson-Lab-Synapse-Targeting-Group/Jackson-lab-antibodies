@@ -1,49 +1,33 @@
 # Jackson Lab Antibody Tracker
 
-Standalone HTML antibody inventory tracker for the Jackson Lab.
+Antibody inventory tracker for the Jackson Lab. The page is static; the shared
+data is stored in a Google Drive file through a small Google Apps Script web app.
 
-**Live site:** https://jackson-lab-synapse-targeting-group.github.io/Jackson-lab-antibodies/antibody-tracker.html
+The page, this repo and the script URL are public, so the data is protected by a
+**shared passphrase** that is NOT stored in this repo.
 
----
+## Daily use
 
-## Daily use (editing data)
+Open the tracker page. The first time in each browser you are asked for the lab
+passphrase. Edits save to the shared data automatically; the page checks for
+teammates' changes every 30 seconds. Click the sync status in the header to
+re-enter the passphrase.
 
-Open `antibody-tracker.html` in any browser. All edits are saved automatically in your browser's localStorage.
+## Setup / maintenance (lab manager)
 
----
+1. Create a Google Apps Script project and paste in `apps-script/Code.gs`.
+2. Project Settings > Script properties > add `PASSPHRASE` (the shared passphrase).
+3. Run `setupDailyBackup` once (authorises Drive access, schedules daily backups).
+4. Deploy > New deployment > Web app: Execute as **Me**, access **Anyone**.
+5. Put the `/exec` URL in `SYNC_URL` in `antibody-tracker.html` and push.
 
-## Publishing updates to the shared site
+To change the passphrase: edit the `PASSPHRASE` script property. Everyone is
+asked again on their next visit.
+To replace a leaked script URL: create a new deployment, update `SYNC_URL`, then
+delete the old deployment (Deploy > Manage deployments > Archive).
 
-### Option A — Auto-publish (recommended)
+Data and backups live in Google Drive: `AntibodyTracker/antibodies.json` and
+`AntibodyTracker/backups/` (snapshots on save, daily, kept 90 days). To restore,
+copy a backup over `antibodies.json` (keep the same file name); the page picks it up.
 
-1. Double-click **`start-watcher.bat`** — leave the window open in the background
-2. Make edits in the tracker as normal
-3. When ready to publish, click **⬆ Export for Web** in the tracker toolbar
-4. The watcher detects the saved file and pushes to GitHub automatically
-5. The live site updates within ~1-2 minutes
-
-### Option B — Manual publish
-
-1. Make edits in the tracker
-2. Click **⬆ Export for Web** — this downloads an updated `antibody-tracker.html`
-3. Replace the file in this folder with the downloaded one
-4. Run in a terminal:
-   ```
-   git add antibody-tracker.html
-   git commit -m "update antibody data"
-   git push
-   ```
-5. Changes appear on the live site within ~1-2 minutes
-
----
-
-## Files
-
-| File | Purpose |
-|------|---------|
-| `antibody-tracker.html` | Main tracker app |
-| `index.html` | Redirect page (sends visitors to tracker) |
-| `start-watcher.bat` | Launches auto-publish watcher |
-| `watch-and-push.ps1` | PowerShell watcher script (used by start-watcher.bat) |
-| `start-tracker.bat` | Launches local HTTP server for Export for Web feature |
-| `save_server.py` | Local Python server (used by start-tracker.bat) |
+Never commit passphrases, tokens or data exports to this repo; it is public.
