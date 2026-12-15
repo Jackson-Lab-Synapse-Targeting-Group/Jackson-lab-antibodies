@@ -4,8 +4,6 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Jackson Lab — Antibody Tracker</title>
-<!-- Microsoft Authentication Library (MSAL) for silent SharePoint sign-in -->
-<script src="https://alcdn.msauth.net/browser/2.38.3/js/msal-browser.min.js"></script>
 <style>
   :root {
     --bg: #0f1117;
@@ -391,7 +389,7 @@
   </div>
   <div style="display:flex;flex-direction:column;align-items:flex-end;gap:5px;margin-left:16px">
     <span id="sync-status" style="font-size:0.75rem;color:var(--muted)">⟳ Loading…</span>
-    <button class="btn" style="padding:4px 10px;font-size:0.72rem" onclick="loadFromSharePoint().then(()=>{currentPrimary=[...primaryData];renderPrimary(currentPrimary);renderSecondary(secondaryData);renderMaps();updateStats();})" title="Reload latest data from SharePoint">↺ Refresh</button>
+    <button class="btn" style="padding:4px 10px;font-size:0.72rem" onclick="loadFromRemote().then(r=>{if(r)refreshViews();})" title="Reload latest shared data">↺ Refresh</button>
   </div>
 </header>
 
@@ -516,138 +514,123 @@
 </div>
 
 <script>
-// ── SHAREPOINT SYNC ───────────────────────────────────────────────────────
-// Uses Microsoft Graph API + MSAL silent sign-in.
-// Any user already logged into their Imperial Microsoft account can read
-// and write automatically — no tokens or setup required.
-//
-// SETUP REQUIRED (one-time, by IT or lab manager):
-//   Register an Azure AD app at portal.azure.com → Azure Active Directory
-//   → App registrations → New registration
-//   - Name: Antibody Tracker
-//   - Supported account types: Accounts in this organizational directory only
-//   - Redirect URI: Single-page application → https://jackson-lab-synapse-targeting-group.github.io/Jackson-lab-antibodies/antibody-tracker.html
-//   Then under API permissions add: Microsoft Graph → Delegated → Files.ReadWrite
-//   Paste the Application (client) ID below.
-const SP_CLIENT_ID   = 'PASTE_AZURE_APP_CLIENT_ID_HERE'; // ← replace this
-const SP_TENANT_ID   = 'imperiallondon.onmicrosoft.com';  // Imperial tenant
-const SP_SITE_HOST   = 'imperiallondon.sharepoint.com';
-const SP_SITE_PATH   = '/sites/Jacksonpapers-WB';
-const SP_DRIVE_PATH  = 'root:/5.Wet lab documents/Antibodies/antibodies.json';
-const GRAPH_BASE     = 'https://graph.microsoft.com/v1.0';
+// ── SHARED SYNC (Google Apps Script) ──────────────────────────────────────
+// Data lives in a Drive file owned by the lab manager and is read/written
+// through a deployed Apps Script web app (see apps-script/Code.gs).
+// Teammates need no login. Paste the web app URL below after deploying.
+const SYNC_URL = 'PASTE_APPS_SCRIPT_URL_HERE';
+const SYNC_CONFIGURED = SYNC_URL.startsWith('https://script.google.com/');
 
-const msalConfig = {
-  auth: {
-    clientId: SP_CLIENT_ID,
-    authority: `https://login.microsoftonline.com/${SP_TENANT_ID}`,
-    redirectUri: location.href.split('?')[0],
-  },
-  cache: { cacheLocation: 'localStorage', storeAuthStateInCookie: false },
-};
-const msalScopes = ['Files.ReadWrite', 'Sites.ReadWrite.All'];
+let remoteRev   = 0;      // revision we last loaded/saved
+let remoteReady = false;  // true only after a successful load (prevents overwriting with stale data)
+let saveInFlight = false;
+let saveQueued   = false;
 
-let msalApp = null;
-let msalAccount = null;
-
-async function getMsalApp() {
-  if (msalApp) return msalApp;
-  if (SP_CLIENT_ID === 'PASTE_AZURE_APP_CLIENT_ID_HERE') return null;
-  msalApp = new msal.PublicClientApplication(msalConfig);
-  await msalApp.initialize();
-  // Handle redirect response (needed for first-time popup flow)
-  try { await msalApp.handleRedirectPromise(); } catch(e) {}
-  const accounts = msalApp.getAllAccounts();
-  if (accounts.length) msalAccount = accounts[0];
-  return msalApp;
+function currentPayload() {
+  return { primary: primaryData, secondary: secondaryData, maps: mapsData };
 }
 
-async function getGraphToken() {
-  const app = await getMsalApp();
-  if (!app) return null;
-  const req = { scopes: msalScopes, account: msalAccount || undefined };
-  try {
-    // Try silent first (user already signed in)
-    const res = await app.acquireTokenSilent(req);
-    msalAccount = res.account;
-    return res.accessToken;
-  } catch(e) {
-    // Fall back to popup (first time or session expired)
-    try {
-      const res = await app.acquireTokenPopup(req);
-      msalAccount = res.account;
-      return res.accessToken;
-    } catch(e2) {
-      console.warn('MSAL auth failed:', e2);
-      return null;
-    }
-  }
+function applyRemoteData(d) {
+  primaryData   = d.primary.map(r => ({ aliquots: null, ...r }));
+  secondaryData = d.secondary;
+  mapsData      = Array.isArray(d.maps) && d.maps.length ? d.maps : JSON.parse(JSON.stringify(SEED_MAPS));
+  clearTimeout(saveState._timer); saveState._timer = null;
+  try { localStorage.setItem(DB_KEY, JSON.stringify({ _version: DB_VERSION, ...currentPayload() })); } catch(e) {}
 }
 
-function spDriveUrl() {
-  const siteId = encodeURIComponent(`${SP_SITE_HOST},${SP_SITE_PATH}`);
-  return `${GRAPH_BASE}/sites/${SP_SITE_HOST}:${SP_SITE_PATH}:/drive/${SP_DRIVE_PATH}`;
+function refreshViews() {
+  currentPrimary = [...primaryData];
+  renderPrimary(currentPrimary);
+  renderSecondary(secondaryData);
+  renderMaps();
+  updateStats();
 }
 
-// ── Load from SharePoint ───────────────────────────────────────────────────
-async function loadFromSharePoint() {
+// ── Load ───────────────────────────────────────────────────────────────────
+// Returns true if the views need re-rendering.
+async function loadFromRemote() {
+  if (!SYNC_CONFIGURED) { showSyncStatus('no-app'); return false; }
   showSyncStatus('loading');
-  const token = await getGraphToken();
-  if (!token) {
-    showSyncStatus('no-app');
-    loadFromLocalStorage();
-    return;
-  }
   try {
-    const res = await fetch(`${GRAPH_BASE}/sites/${SP_SITE_HOST}:${SP_SITE_PATH}:/drive/${SP_DRIVE_PATH}:/content`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    if (res.status === 404) {
-      // File doesn't exist yet — use seeds, will be created on first save
+    const res = await fetch(`${SYNC_URL}?t=${Date.now()}`);
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.error || 'Bad response');
+    remoteRev = j.rev;
+    remoteReady = true;
+    if (j.data == null) {
+      // Nothing stored yet: keep what this browser has and publish it
       showSyncStatus('no-file');
-      resetToSeeds();
-      return;
+      saveToRemote();
+      return false;
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const d = await res.json();
-    if (!Array.isArray(d.primary) || !Array.isArray(d.secondary)) throw new Error('Bad shape');
-    primaryData   = d.primary.map(r => ({ aliquots: null, ...r }));
-    secondaryData = d.secondary;
-    mapsData      = Array.isArray(d.maps) && d.maps.length ? d.maps : JSON.parse(JSON.stringify(SEED_MAPS));
-    localStorage.setItem('jacksonLabAbs', JSON.stringify({ primary: primaryData, secondary: secondaryData, maps: mapsData }));
+    if (!Array.isArray(j.data.primary) || !Array.isArray(j.data.secondary)) throw new Error('Bad shape');
+    applyRemoteData(j.data);
     showSyncStatus('ok');
+    return true;
   } catch(e) {
-    console.warn('SharePoint load failed, using local cache:', e);
+    console.warn('Remote load failed, using local cache:', e);
+    remoteReady = false;
     showSyncStatus('offline');
-    loadFromLocalStorage();
+    return false;
   }
 }
 
-// ── Save to SharePoint ─────────────────────────────────────────────────────
-async function saveToSharePoint() {
-  const token = await getGraphToken();
-  if (!token) {
-    showSyncStatus('no-app');
-    toast('Not connected to SharePoint — changes saved locally only', 'error');
+// Periodic check for teammates' changes (only when we have nothing unsaved)
+async function pollRemote() {
+  if (!SYNC_CONFIGURED || !remoteReady || saveInFlight || saveQueued || saveState._timer) return;
+  try {
+    const res = await fetch(`${SYNC_URL}?t=${Date.now()}`);
+    const j = await res.json();
+    if (!j.ok || j.data == null || j.rev === remoteRev) return;
+    if (saveInFlight || saveState._timer) return;
+    remoteRev = j.rev;
+    applyRemoteData(j.data);
+    refreshViews();
+    showSyncStatus('ok');
+    toast('Updated with a teammate\'s changes');
+  } catch(e) { /* ignore transient errors */ }
+}
+
+// ── Save ───────────────────────────────────────────────────────────────────
+async function saveToRemote(force = false) {
+  if (!SYNC_CONFIGURED) { showSyncStatus('no-app'); return; }
+  if (!remoteReady) {
+    showSyncStatus('offline');
+    toast('Not connected - changes saved on this computer only', 'error');
     return;
   }
+  if (saveInFlight) { saveQueued = true; return; }
+  saveInFlight = true;
   showSyncStatus('saving');
   try {
-    const body = JSON.stringify({ primary: primaryData, secondary: secondaryData, maps: mapsData }, null, 2);
-    const res = await fetch(`${GRAPH_BASE}/sites/${SP_SITE_HOST}:${SP_SITE_PATH}:/drive/${SP_DRIVE_PATH}:/content`, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body,
+    const res = await fetch(SYNC_URL, {
+      method: 'POST',
+      // text/plain avoids a CORS preflight, which Apps Script does not support
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ baseRev: remoteRev, data: currentPayload(), force }),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    showSyncStatus('ok');
-    toast('Saved to SharePoint');
+    const j = await res.json();
+    if (j.ok) {
+      remoteRev = j.rev;
+      showSyncStatus('ok');
+      toast('Saved');
+    } else if (j.conflict) {
+      // Someone else saved first: take their version so nothing of theirs is lost
+      remoteRev = j.rev;
+      applyRemoteData(j.data);
+      refreshViews();
+      showSyncStatus('ok');
+      toast('A teammate saved at the same time - loaded their version. Please redo your last change.', 'error');
+    } else {
+      throw new Error(j.error || 'Save rejected');
+    }
   } catch(e) {
-    console.error('SharePoint save error:', e);
+    console.error('Remote save error:', e);
     showSyncStatus('error');
-    toast('SharePoint save failed — changes kept locally', 'error');
+    toast('Save failed - ' + e.message + ' (kept on this computer)', 'error');
+  } finally {
+    saveInFlight = false;
+    if (saveQueued) { saveQueued = false; saveToRemote(); }
   }
 }
 
@@ -657,10 +640,10 @@ function showSyncStatus(state) {
   const map = {
     loading:   ['⟳ Loading…',                    'var(--muted)'],
     saving:    ['⟳ Saving…',                     'var(--accent)'],
-    ok:        ['✓ SharePoint synced',            'var(--green)'],
-    offline:   ['⚠ Offline — cached data',       'var(--yellow)'],
-    'no-file': ['⚠ No data file yet — will create on first save', 'var(--yellow)'],
-    'no-app':  ['⚙ Azure app not configured',    'var(--muted)'],
+    ok:        ['✓ Shared data synced',           'var(--green)'],
+    offline:   ['⚠ Offline - cached data (not saving to shared)', 'var(--yellow)'],
+    'no-file': ['⚠ No shared data yet - publishing this browser\'s data', 'var(--yellow)'],
+    'no-app':  ['⚙ Sync URL not configured',      'var(--muted)'],
     error:     ['✕ Sync error',                  'var(--red)'],
   };
   const [text, color] = map[state] || map.error;
@@ -821,16 +804,11 @@ function loadFromLocalStorage() {
 }
 
 // loadState loads from localStorage immediately for fast render,
-// then fetches from SharePoint and re-renders with fresh data.
+// then fetches the shared data and re-renders with fresh data.
 function loadState() {
   loadFromLocalStorage();
-  loadFromSharePoint().then(() => {
-    currentPrimary = [...primaryData];
-    renderPrimary(currentPrimary);
-    renderSecondary(secondaryData);
-    renderMaps();
-    updateStats();
-  });
+  loadFromRemote().then(changed => { if (changed) refreshViews(); });
+  setInterval(pollRemote, 30000);
 }
 
 function resetToSeeds() {
@@ -850,9 +828,9 @@ function saveState() {
       maps: mapsData
     }));
   } catch(e) {}
-  // Debounce SharePoint saves (avoid rapid calls from e.g. aliquot +/- buttons)
+  // Debounce shared saves (avoid rapid calls from e.g. aliquot +/- buttons)
   clearTimeout(saveState._timer);
-  saveState._timer = setTimeout(() => saveToSharePoint(), 800);
+  saveState._timer = setTimeout(() => { saveState._timer = null; saveToRemote(); }, 800);
 }
 
 function forceResetToSeeds() {
